@@ -32,3 +32,4 @@ output/
 __pycache__/
 *.pyc
 *.log
+*.csv

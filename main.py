@@ -7,6 +7,8 @@ import random
 from datetime import datetime
 import logging
 from utils import preprocessText, sentimentAnalysis
+import glob
+from visual import show_cloud
 
 # Load environment variables from .env file
 load_dotenv()
@@ -149,13 +151,42 @@ def scraper():
     except Exception as e:
         logging.error(f"Error in scraper execution: {e}")
 
+# Function to combine CSV files
+def combine_csv_files():
+    try:
+        # Get a list of all CSV files in the output directory
+        csv_files = glob.glob(os.path.join(output_dir, "*.csv"))
+
+        if not csv_files:
+            logging.warning("No CSV files found in the output directory.")
+            return
+
+        combined_df = pd.DataFrame()
+
+        for file in csv_files:
+            df = pd.read_csv(file)
+            combined_df = pd.concat([combined_df, df], ignore_index=True)
+
+        # Remove duplicate rows based on the 'Id' column
+        combined_df.drop_duplicates(subset="Id", keep="first", inplace=True)
+        combined_df.to_csv('final_output_processed.csv', index=False, encoding='utf-8')
+        logging.info(f"Combined CSV saved to 'final_output_processed.csv'")
+
+    except Exception as csv_error:
+        logging.error(f"Error while combining CSV files: {csv_error}")
 
 # Main Function
 def main():
     try:
-        logging.info("Starting the scrapper...")
-        scraper()
-        logging.info("Scrapper exited successfully.")
+        # logging.info("Starting the scrapper...")
+        # scraper()
+        # logging.info("Scrapper exited successfully.")
+        # logging.info("Combining CSV files...")
+        # combine_csv_files()
+        # logging.info("Process completed successfully.")
+        logging.info("Generating WordCloud...")
+        show_cloud()
+        logging.info("WordCloud generated successfully.")
     except Exception as e:
         logging.error(f"An error occurred in the main function: {e}")
     return 0

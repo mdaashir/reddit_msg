@@ -2,27 +2,17 @@ from wordcloud import WordCloud, STOPWORDS
 import matplotlib.pyplot as plt
 import pandas as pd
 
-
-
-
 # plot the WordCloud image					
 def show_cloud():
-    
-	df = pd.read_csv(r"Sentiment-analysis-with-Reddit-Api/Submissions_With_Vader.csv", encoding ="latin-1")
-
+	df = pd.read_csv('final_output_processed.csv', encoding ="latin-1")
 	comment_words = ''
 	stopwords = set(STOPWORDS)
 
-	# iterate through the csv file
 	for val in df.items():
-		
 		# typecast each val to string
 		val = str(val)
-
-		# split the value
 		tokens = val.split()
-		
-		# Converts each token into lowercase
+
 		for i in range(len(tokens)):
 			tokens[i] = tokens[i].lower()
 		
@@ -32,10 +22,10 @@ def show_cloud():
 					background_color ='white',
 					stopwords = stopwords,
 					min_font_size = 10).generate(comment_words)
+
 	plt.figure(figsize = (8, 8), facecolor = None)
 	plt.imshow(wordcloud)
 	plt.axis("off")
 	plt.tight_layout(pad = 0)
-
 
 	plt.show()
