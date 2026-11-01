@@ -48,3 +48,24 @@ def sentimentAnalysis(cleaned_text):
             return value, "Basic sadness"
 
     return 0, "You're Okay!"
+
+
+SENTIMENT_COMPONENTS = ("neg", "neu", "pos", "compound")
+
+_analyzer = None
+
+
+def getAnalyzer():
+    # Reuses one SentimentIntensityAnalyzer instead of rebuilding its lexicon per call.
+    global _analyzer
+    if _analyzer is None:
+        _analyzer = SentimentIntensityAnalyzer()
+    return _analyzer
+
+
+def sentimentComponents(text):
+    # Returns raw VADER components, or None when there is no analysable text.
+    if not isinstance(text, str) or not text.strip():
+        return None
+    scores = getAnalyzer().polarity_scores(text)
+    return {name: round(scores[name], 4) for name in SENTIMENT_COMPONENTS}
