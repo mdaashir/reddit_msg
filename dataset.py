@@ -291,6 +291,7 @@ class BuildStats:
     current_posts: int = 0
     rows_written: int = 0
     rows_in_database: int = 0
+    posts_tagged: int = 0
 
 
 def iterRunFiles(raw_dir):
@@ -336,8 +337,9 @@ def initSchema(connection):
     connection.commit()
 
 
-def upsertPosts(connection, rows):
+def upsertPosts(connection, rows, row_topics=None):
     # Keeps exactly one row per post and replaces legacy rows once an id arrives.
+    topics = row_topics or {}
     for row in rows:
         if row["reddit_id"] is not None:
             connection.execute(
@@ -350,7 +352,17 @@ def upsertPosts(connection, rows):
             (row["natural_key"],),
         ).fetchone():
             continue
-        connection.execute(INSERT_SQL, row)
+        cursor = connection.execute(INSERT_SQL, row)
+        if cursor.rowcount == 0:
+            continue
+        connection.execute(
+            "DELETE FROM post_topics WHERE post_key = ?", (row["post_key"],)
+        )
+        for keyword in topics.get(row["post_key"], ()):
+            connection.execute(
+                "INSERT OR IGNORE INTO post_topics (post_key, keyword) VALUES (?, ?)",
+                (row["post_key"], keyword),
+            )
     connection.commit()
 
 
@@ -369,9 +381,11 @@ def _collectRuns(paths, workers):
         return list(pool.map(_readRunTask, paths))
 
 
-def buildDataset(raw_dir, db_path, workers=None):
+def buildDataset(raw_dir, db_path, workers=None, keywords=None):
     if workers is None:
         workers = min(8, os.cpu_count() or 1)
+    if keywords is None:
+        keywords = loadKeywords()
     stats = BuildStats()
     rows = []
     for path, run_rows, skipped, error in _collectRuns(iterRunFiles(raw_dir), workers):
@@ -393,10 +407,19 @@ def buildDataset(raw_dir, db_path, workers=None):
     )
     stats.current_posts = len(unique_rows) - stats.legacy_posts
 
+    compiled = compileTopics(keywords)
+    row_topics = {}
+    for row in unique_rows:
+        text = " ".join(
+            part for part in (row["processed_title"], row["processed_text"]) if part
+        )
+        row_topics[row["post_key"]] = matchTopics(text, compiled)
+    stats.posts_tagged = sum(1 for tags in row_topics.values() if tags)
+
     connection = connect(db_path)
     try:
         initSchema(connection)
-        upsertPosts(connection, unique_rows)
+        upsertPosts(connection, unique_rows, row_topics)
         stats.rows_in_database = connection.execute(
             "SELECT COUNT(*) FROM posts"
         ).fetchone()[0]
