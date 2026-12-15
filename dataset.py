@@ -228,6 +228,11 @@ EXPORT_COLUMNS = (
     "text_neu",
     "text_pos",
     "text_compound",
+    "topics",
+)
+
+POST_EXPORT_COLUMNS = tuple(
+    column for column in EXPORT_COLUMNS if column != "topics"
 )
 
 SCHEMA = """
@@ -429,15 +434,25 @@ def buildDataset(raw_dir, db_path, workers=None, keywords=None):
 
 
 def exportDataset(db_path, out_path, include_author=True):
-    columns = [c for c in EXPORT_COLUMNS if include_author or c != "author"]
+    columns = [c for c in POST_EXPORT_COLUMNS if include_author or c != "author"]
     connection = connect(db_path)
     try:
         frame = pd.read_sql_query(
             f"SELECT {', '.join(columns)} FROM posts ORDER BY created_utc, post_key",
             connection,
         )
+        topic_rows = pd.read_sql_query(
+            "SELECT post_key, keyword FROM post_topics "
+            "ORDER BY post_key, keyword",
+            connection,
+        )
     finally:
         connection.close()
+    if topic_rows.empty:
+        frame["topics"] = ""
+    else:
+        grouped = topic_rows.groupby("post_key")["keyword"].apply(";".join)
+        frame["topics"] = frame["post_key"].map(grouped).fillna("")
     out = Path(out_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     frame.to_csv(out, index=False, encoding="utf-8")
