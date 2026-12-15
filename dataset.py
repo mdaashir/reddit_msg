@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import re
+import sqlite3
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -169,3 +172,240 @@ def normalizeRecord(record, provenance, source_file, schema_version):
         row[f"title_{name}"] = title_sentiment.get(name)
         row[f"text_{name}"] = text_sentiment.get(name)
     return row
+
+
+POST_FIELDS = (
+    "post_key",
+    "natural_key",
+    "reddit_id",
+    "subreddit",
+    "post_type",
+    "fetched_at",
+    "schema_version",
+    "source_file",
+    "author",
+    "title",
+    "selftext",
+    "score",
+    "num_comments",
+    "created_utc",
+    "processed_title",
+    "processed_text",
+    "title_neg",
+    "title_neu",
+    "title_pos",
+    "title_compound",
+    "text_neg",
+    "text_neu",
+    "text_pos",
+    "text_compound",
+)
+
+EXPORT_COLUMNS = (
+    "post_key",
+    "reddit_id",
+    "subreddit",
+    "post_type",
+    "fetched_at",
+    "schema_version",
+    "source_file",
+    "author",
+    "title",
+    "selftext",
+    "score",
+    "num_comments",
+    "created_utc",
+    "processed_title",
+    "processed_text",
+    "title_neg",
+    "title_neu",
+    "title_pos",
+    "title_compound",
+    "text_neg",
+    "text_neu",
+    "text_pos",
+    "text_compound",
+)
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS posts (
+    post_key TEXT PRIMARY KEY,
+    natural_key TEXT NOT NULL,
+    reddit_id TEXT,
+    subreddit TEXT NOT NULL,
+    post_type TEXT,
+    fetched_at TEXT NOT NULL,
+    schema_version INTEGER NOT NULL,
+    source_file TEXT,
+    author TEXT,
+    title TEXT NOT NULL,
+    selftext TEXT,
+    score INTEGER,
+    num_comments INTEGER,
+    created_utc TEXT NOT NULL,
+    processed_title TEXT,
+    processed_text TEXT,
+    title_neg REAL,
+    title_neu REAL,
+    title_pos REAL,
+    title_compound REAL,
+    text_neg REAL,
+    text_neu REAL,
+    text_pos REAL,
+    text_compound REAL
+);
+CREATE INDEX IF NOT EXISTS idx_posts_natural_key ON posts(natural_key);
+CREATE INDEX IF NOT EXISTS idx_posts_subreddit ON posts(subreddit);
+CREATE INDEX IF NOT EXISTS idx_posts_created_utc ON posts(created_utc);
+"""
+
+UPDATED_FIELDS = ", ".join(
+    f"{field}=excluded.{field}" for field in POST_FIELDS if field != "post_key"
+)
+
+INSERT_SQL = (
+    f"INSERT INTO posts ({', '.join(POST_FIELDS)}) "
+    f"VALUES ({', '.join(':' + field for field in POST_FIELDS)}) "
+    f"ON CONFLICT(post_key) DO UPDATE SET {UPDATED_FIELDS} "
+    "WHERE excluded.fetched_at >= posts.fetched_at"
+)
+
+
+@dataclass
+class BuildStats:
+    files_read: int = 0
+    files_skipped: int = 0
+    records_read: int = 0
+    records_skipped: int = 0
+    duplicates_dropped: int = 0
+    legacy_posts: int = 0
+    current_posts: int = 0
+    rows_written: int = 0
+    rows_in_database: int = 0
+
+
+def iterRunFiles(raw_dir):
+    # Deterministic order keeps rebuilds reproducible.
+    return sorted(Path(raw_dir).glob("*.csv"), key=lambda path: path.name)
+
+
+def _prefer(candidate, existing):
+    # Prefers rows that carry a Reddit id, then the freshest fetch, then real text.
+    candidate_has_id = candidate["reddit_id"] is not None
+    existing_has_id = existing["reddit_id"] is not None
+    if candidate_has_id != existing_has_id:
+        return candidate_has_id
+    if candidate["fetched_at"] != existing["fetched_at"]:
+        return candidate["fetched_at"] > existing["fetched_at"]
+    if bool(candidate["selftext"]) != bool(existing["selftext"]):
+        return bool(candidate["selftext"])
+    return False
+
+
+def deduplicate(rows):
+    # One row per post, matched across runs and across schema generations.
+    chosen = {}
+    for row in rows:
+        key = row["natural_key"]
+        existing = chosen.get(key)
+        if existing is None or _prefer(row, existing):
+            chosen[key] = row
+    return chosen
+
+
+def connect(db_path):
+    path = Path(db_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    connection = sqlite3.connect(path)
+    connection.row_factory = sqlite3.Row
+    return connection
+
+
+def initSchema(connection):
+    connection.executescript(SCHEMA)
+    connection.commit()
+
+
+def upsertPosts(connection, rows):
+    # Keeps exactly one row per post and replaces legacy rows once an id arrives.
+    for row in rows:
+        if row["reddit_id"] is not None:
+            connection.execute(
+                "DELETE FROM posts WHERE natural_key = ? AND post_key LIKE 'legacy:%'",
+                (row["natural_key"],),
+            )
+        elif connection.execute(
+            "SELECT 1 FROM posts WHERE natural_key = ? "
+            "AND post_key LIKE 'id:%' LIMIT 1",
+            (row["natural_key"],),
+        ).fetchone():
+            continue
+        connection.execute(INSERT_SQL, row)
+    connection.commit()
+
+
+def _readRunTask(path):
+    try:
+        run_rows, skipped = readRun(path)
+    except ValueError as error:
+        return path, None, 0, str(error)
+    return path, run_rows, skipped, None
+
+
+def _collectRuns(paths, workers):
+    if workers <= 1 or len(paths) <= 1:
+        return [_readRunTask(path) for path in paths]
+    with ProcessPoolExecutor(max_workers=min(workers, len(paths))) as pool:
+        return list(pool.map(_readRunTask, paths))
+
+
+def buildDataset(raw_dir, db_path, workers=None):
+    if workers is None:
+        workers = min(8, os.cpu_count() or 1)
+    stats = BuildStats()
+    rows = []
+    for path, run_rows, skipped, error in _collectRuns(iterRunFiles(raw_dir), workers):
+        if error is not None:
+            LOGGER.error("Skipping %s: %s", path.name, error)
+            stats.files_skipped += 1
+            continue
+        stats.files_read += 1
+        stats.records_read += len(run_rows) + skipped
+        stats.records_skipped += skipped
+        rows.extend(run_rows)
+
+    chosen = deduplicate(rows)
+    stats.duplicates_dropped = len(rows) - len(chosen)
+    unique_rows = list(chosen.values())
+    stats.rows_written = len(unique_rows)
+    stats.legacy_posts = sum(
+        1 for row in unique_rows if row["schema_version"] == SCHEMA_VERSION_LEGACY
+    )
+    stats.current_posts = len(unique_rows) - stats.legacy_posts
+
+    connection = connect(db_path)
+    try:
+        initSchema(connection)
+        upsertPosts(connection, unique_rows)
+        stats.rows_in_database = connection.execute(
+            "SELECT COUNT(*) FROM posts"
+        ).fetchone()[0]
+    finally:
+        connection.close()
+    return stats
+
+
+def exportDataset(db_path, out_path, include_author=True):
+    columns = [c for c in EXPORT_COLUMNS if include_author or c != "author"]
+    connection = connect(db_path)
+    try:
+        frame = pd.read_sql_query(
+            f"SELECT {', '.join(columns)} FROM posts ORDER BY created_utc, post_key",
+            connection,
+        )
+    finally:
+        connection.close()
+    out = Path(out_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    frame.to_csv(out, index=False, encoding="utf-8")
+    return len(frame)
