@@ -344,7 +344,11 @@ def initSchema(connection):
 
 def upsertPosts(connection, rows, row_topics=None):
     # Keeps exactly one row per post and replaces legacy rows once an id arrives.
+    # Returns the number of posts whose topics were actually written: rows
+    # skipped by either continue guard below never reach the write, so they
+    # must not count as tagged.
     topics = row_topics or {}
+    posts_tagged = 0
     for row in rows:
         if row["reddit_id"] is not None:
             connection.execute(
@@ -368,7 +372,10 @@ def upsertPosts(connection, rows, row_topics=None):
                 "INSERT OR IGNORE INTO post_topics (post_key, keyword) VALUES (?, ?)",
                 (row["post_key"], keyword),
             )
+        if topics.get(row["post_key"]):
+            posts_tagged += 1
     connection.commit()
+    return posts_tagged
 
 
 def _readRunTask(path):
@@ -419,12 +426,11 @@ def buildDataset(raw_dir, db_path, workers=None, keywords=None):
             part for part in (row["processed_title"], row["processed_text"]) if part
         )
         row_topics[row["post_key"]] = matchTopics(text, compiled)
-    stats.posts_tagged = sum(1 for tags in row_topics.values() if tags)
 
     connection = connect(db_path)
     try:
         initSchema(connection)
-        upsertPosts(connection, unique_rows, row_topics)
+        stats.posts_tagged = upsertPosts(connection, unique_rows, row_topics)
         stats.rows_in_database = connection.execute(
             "SELECT COUNT(*) FROM posts"
         ).fetchone()[0]
@@ -441,6 +447,17 @@ def exportDataset(db_path, out_path, include_author=True):
             f"SELECT {', '.join(columns)} FROM posts ORDER BY created_utc, post_key",
             connection,
         )
+        # Databases created before post_topics existed have no such table;
+        # create it narrowly (same definition as in SCHEMA) so the export
+        # below yields an empty topics column instead of failing. Running
+        # this after the posts query keeps a missing-posts database an error.
+        connection.execute(
+            "CREATE TABLE IF NOT EXISTS post_topics ("
+            "post_key TEXT NOT NULL REFERENCES posts(post_key) ON DELETE CASCADE, "
+            "keyword TEXT NOT NULL, "
+            "PRIMARY KEY (post_key, keyword))"
+        )
+        connection.commit()
         topic_rows = pd.read_sql_query(
             "SELECT post_key, keyword FROM post_topics "
             "ORDER BY post_key, keyword",
