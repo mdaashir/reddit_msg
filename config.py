@@ -29,6 +29,11 @@ def _dedupe(entries):
 
 def loadSubreddits(path=DEFAULT_SUBREDDITS):
     entries = _readEntries(path)
+    if not entries:
+        raise ValueError(
+            f"{path}: no subreddits are configured "
+            "(file is empty or contains only comments)"
+        )
     invalid = [entry for entry in entries if not SUBREDDIT_NAME.fullmatch(entry)]
     if invalid:
         raise ValueError(

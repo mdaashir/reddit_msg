@@ -17,6 +17,26 @@ DEFAULT_DB = "dataset.db"
 DEFAULT_EXPORT = "final_output_processed.csv"
 
 
+def _positiveInt(value):
+    try:
+        number = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"invalid integer value: {value!r}") from None
+    if number < 1:
+        raise argparse.ArgumentTypeError(f"value must be at least 1: {value!r}")
+    return number
+
+
+def _nonNegativeFloat(value):
+    try:
+        number = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"invalid float value: {value!r}") from None
+    if number < 0:
+        raise argparse.ArgumentTypeError(f"value must be at least 0: {value!r}")
+    return number
+
+
 def _ingestCommand(args):
     load_dotenv()
     try:
@@ -31,12 +51,18 @@ def _ingestCommand(args):
             pause=args.pause,
             retries=args.retries,
         )
-    except ValueError as error:
+    except (OSError, ValueError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 1
     print(f"runs written: {stats.runs_written}")
     print(f"posts written: {stats.posts_written}")
     print(f"subreddits skipped: {stats.subreddits_skipped}")
+    if stats.runs_written == 0:
+        print(
+            f"error: no runs written; {stats.subreddits_skipped} subreddit(s) skipped",
+            file=sys.stderr,
+        )
+        return 1
     return 0
 
 
@@ -67,11 +93,11 @@ def buildParser():
     )
     ingest_parser.add_argument("--subreddits", default=str(DEFAULT_SUBREDDITS))
     ingest_parser.add_argument("--out-dir", default=DEFAULT_RAW_DIR)
-    ingest_parser.add_argument("--limit", type=int, default=None)
+    ingest_parser.add_argument("--limit", type=_positiveInt, default=None)
     ingest_parser.add_argument("--sort", choices=SORT_CHOICES, default="top")
     ingest_parser.add_argument("--since", default=None)
-    ingest_parser.add_argument("--pause", type=float, default=2.0)
-    ingest_parser.add_argument("--retries", type=int, default=3)
+    ingest_parser.add_argument("--pause", type=_nonNegativeFloat, default=2.0)
+    ingest_parser.add_argument("--retries", type=_positiveInt, default=3)
     ingest_parser.set_defaults(handler=_ingestCommand)
 
     build_parser = subparsers.add_parser(

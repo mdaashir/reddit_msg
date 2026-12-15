@@ -145,6 +145,27 @@ def test_fetch_gives_up_after_retries():
     assert len(sleeps) == 2
 
 
+def test_fetch_with_zero_retries_makes_one_attempt():
+    subreddit = FakeSubreddit([ConnectionError("boom")] * 3)
+    reddit = FakeReddit({"IVF": subreddit})
+    sleeps = []
+
+    with pytest.raises(FetchFailedError) as error:
+        fetchWithRetry(
+            reddit,
+            "IVF",
+            retries=0,
+            base_delay=2.0,
+            sleep=sleeps.append,
+            jitter=lambda: 1.0,
+        )
+
+    assert subreddit.top.calls == 1
+    assert sleeps == []
+    assert "0 attempts" not in str(error.value)
+    assert "after 1 attempts" in str(error.value)
+
+
 def test_fetch_does_not_retry_missing_subreddit():
     subreddit = FakeSubreddit([FakeHTTPError(404)])
     reddit = FakeReddit({"IVF": subreddit})

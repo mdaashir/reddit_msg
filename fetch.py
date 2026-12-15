@@ -98,6 +98,7 @@ def fetchWithRetry(
     sleep=time.sleep,
     jitter=random.random,
 ):
+    attempts = max(1, retries)
     attempt = 0
     while True:
         attempt += 1
@@ -110,16 +111,16 @@ def fetchWithRetry(
                 ) from error
             if not isTransient(error):
                 raise
-            if attempt >= retries:
+            if attempt >= attempts:
                 raise FetchFailedError(
-                    f"Failed to fetch r/{subreddit_name} after {retries} attempts: {error}"
+                    f"Failed to fetch r/{subreddit_name} after {attempts} attempts: {error}"
                 ) from error
             delay = base_delay * (2 ** (attempt - 1)) * (0.5 + jitter() * 0.5)
             LOGGER.warning(
                 "Transient error for r/%s (attempt %d/%d): %s; retrying in %.1fs",
                 subreddit_name,
                 attempt,
-                retries,
+                attempts,
                 error,
                 delay,
             )

@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import time
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pandas as pd
@@ -53,8 +53,12 @@ def writeRun(out_dir, subreddit, sort, posts, fetched_at=None):
     directory = Path(out_dir)
     directory.mkdir(parents=True, exist_ok=True)
     fetched = fetched_at or datetime.now(timezone.utc)
-    stamp = fetched.strftime("%Y-%m-%d_%H-%M-%S")
-    path = directory / f"{subreddit}_[{sort}]_{stamp}.csv"
+    while True:
+        stamp = fetched.strftime("%Y-%m-%d_%H-%M-%S")
+        path = directory / f"{subreddit}_[{sort}]_{stamp}.csv"
+        if not path.exists():
+            break
+        fetched += timedelta(seconds=1)
     pd.DataFrame(posts, columns=list(RUN_COLUMNS)).to_csv(
         path, index=False, encoding="utf-8"
     )
@@ -87,11 +91,16 @@ def ingestSubreddits(
             LOGGER.error("Skipping r/%s after fetch failure: %s", name, error)
             stats.subreddits_skipped += 1
             continue
-        posts = filterSince(posts, since)
-        if not posts:
-            LOGGER.info("No posts for r/%s (%s) to write", name, sort)
+        try:
+            posts = filterSince(posts, since)
+            if not posts:
+                LOGGER.info("No posts for r/%s (%s) to write", name, sort)
+                continue
+            path = writeRun(out_dir, name, sort, posts)
+        except Exception as error:
+            LOGGER.error("Skipping r/%s after write failure: %s", name, error)
+            stats.subreddits_skipped += 1
             continue
-        path = writeRun(out_dir, name, sort, posts)
         stats.runs_written += 1
         stats.posts_written += len(posts)
         LOGGER.info("Wrote %d posts to %s", len(posts), path)
