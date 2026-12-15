@@ -50,9 +50,10 @@ def parseRunFilename(path):
     return RunProvenance(subreddit=subreddit, post_type=post_type, fetched_at=fetched_at)
 
 
-def naturalKey(title, created_utc, author):
+def naturalKey(title, created_utc):
     # Identity that survives schema changes and re-scrapes without a Reddit id.
-    parts = [title or "", created_utc or "", author or ""]
+    # Author is excluded because older runs never stored it.
+    parts = [title or "", created_utc or ""]
     return hashlib.sha1("\x1f".join(parts).encode("utf-8")).hexdigest()
 
 
@@ -145,7 +146,7 @@ def normalizeRecord(record, provenance, source_file, schema_version):
     selftext = _cleanText(record.get("Text"))
     author = _cleanText(record.get("Author"))
     reddit_id = _cleanText(record.get("Id"))
-    natural_key = naturalKey(title, created_utc, author)
+    natural_key = naturalKey(title, created_utc)
     processed_title = preprocessText(title)
     processed_text = preprocessText(selftext) if selftext else None
     title_sentiment = sentimentComponents(processed_title) or {}
