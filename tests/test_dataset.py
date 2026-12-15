@@ -350,3 +350,191 @@ def test_cli_build_and_export(tmp_path, capsys):
     assert cli_main(["export", "--db", str(db), "--out", str(out)]) == 0
     assert "exported 1 rows" in capsys.readouterr().out
     assert out.exists()
+
+
+def test_build_tags_posts_with_configured_keywords(tmp_path):
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    writeRun(
+        raw / "IVF_2025-02-13_03-28-07.csv",
+        [
+            currentPost("Our IVF journey", "abc1"),
+            currentPost("Unrelated title", "abc2", text="mentions fertility treatment"),
+        ],
+        CURRENT_COLUMNS,
+    )
+    db = tmp_path / "dataset.db"
+
+    stats = buildDataset(
+        raw, db, workers=1, keywords=["IVF", "fertility", "ivf journey"]
+    )
+
+    assert stats.posts_tagged == 2
+    connection = connect(db)
+    rows = connection.execute(
+        "SELECT post_key, keyword FROM post_topics ORDER BY post_key, keyword"
+    ).fetchall()
+    connection.close()
+    assert [(row["post_key"], row["keyword"]) for row in rows] == [
+        ("id:abc1", "IVF"),
+        ("id:abc1", "ivf journey"),
+        ("id:abc2", "fertility"),
+    ]
+
+
+def test_rebuild_replaces_topics_when_keywords_change(tmp_path):
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    writeRun(
+        raw / "IVF_2025-02-13_03-28-07.csv",
+        [currentPost("Our IVF journey", "abc1")],
+        CURRENT_COLUMNS,
+    )
+    db = tmp_path / "dataset.db"
+
+    buildDataset(raw, db, workers=1, keywords=["IVF"])
+    buildDataset(raw, db, workers=1, keywords=["fertility", "pregnancy"])
+
+    connection = connect(db)
+    keywords = [
+        row["keyword"]
+        for row in connection.execute("SELECT keyword FROM post_topics")
+    ]
+    connection.close()
+    assert keywords == []
+
+
+def test_legacy_upgrade_keeps_topics_on_id_key(tmp_path):
+    legacy = tmp_path / "legacy"
+    legacy.mkdir()
+    current = tmp_path / "current"
+    current.mkdir()
+    writeRun(
+        legacy / "IVF_2025-02-13_03-28-07.csv",
+        [legacyPost("IVF journey")],
+        CORE_COLUMNS,
+    )
+    writeRun(
+        current / "IVF_2025-02-14_03-28-07.csv",
+        [currentPost("IVF journey", "abc1")],
+        CURRENT_COLUMNS,
+    )
+    db = tmp_path / "dataset.db"
+
+    buildDataset(legacy, db, workers=1, keywords=["IVF"])
+    buildDataset(current, db, workers=1, keywords=["IVF"])
+
+    connection = connect(db)
+    posts = [row["post_key"] for row in connection.execute("SELECT post_key FROM posts")]
+    tags = [
+        (row["post_key"], row["keyword"])
+        for row in connection.execute("SELECT post_key, keyword FROM post_topics")
+    ]
+    connection.close()
+    assert posts == ["id:abc1"]
+    assert tags == [("id:abc1", "IVF")]
+
+
+def test_older_fetch_does_not_overwrite_topics(tmp_path):
+    newer = tmp_path / "newer"
+    newer.mkdir()
+    older = tmp_path / "older"
+    older.mkdir()
+    writeRun(
+        newer / "IVF_2025-02-14_03-28-07.csv",
+        [currentPost("IVF journey", "abc1")],
+        CURRENT_COLUMNS,
+    )
+    writeRun(
+        older / "IVF_2025-02-13_03-28-07.csv",
+        [currentPost("IVF journey", "abc1")],
+        CURRENT_COLUMNS,
+    )
+    db = tmp_path / "dataset.db"
+
+    buildDataset(newer, db, workers=1, keywords=["IVF"])
+    buildDataset(older, db, workers=1, keywords=["TTC"])
+
+    connection = connect(db)
+    tags = [row["keyword"] for row in connection.execute("SELECT keyword FROM post_topics")]
+    connection.close()
+    assert tags == ["IVF"]
+
+
+def test_export_includes_semicolon_topics(tmp_path):
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    writeRun(
+        raw / "IVF_2025-02-13_03-28-07.csv",
+        [
+            currentPost("alpha beta treatment", "abc1"),
+            currentPost("nothing here", "abc2"),
+        ],
+        CURRENT_COLUMNS,
+    )
+    db = tmp_path / "dataset.db"
+    buildDataset(raw, db, workers=1, keywords=["alpha", "beta"])
+    out = tmp_path / "export.csv"
+
+    exportDataset(db, out)
+
+    exported = pd.read_csv(out, keep_default_na=False).set_index("reddit_id")
+    assert exported.loc["abc1", "topics"] == "alpha;beta"
+    assert exported.loc["abc2", "topics"] == ""
+
+
+def test_cli_build_uses_keywords_file(tmp_path, capsys):
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    writeRun(
+        raw / "IVF_2025-02-13_03-28-07.csv",
+        [currentPost("Our IVF journey", "abc1")],
+        CURRENT_COLUMNS,
+    )
+    keywords = tmp_path / "keywords.txt"
+    keywords.write_text("IVF\nTTC\n", encoding="utf-8")
+    db = tmp_path / "dataset.db"
+
+    code = cli_main(
+        [
+            "build",
+            "--raw-dir",
+            str(raw),
+            "--db",
+            str(db),
+            "--workers",
+            "1",
+            "--keywords",
+            str(keywords),
+        ]
+    )
+
+    assert code == 0
+    assert "posts tagged: 1" in capsys.readouterr().out
+    connection = connect(db)
+    tags = [row["keyword"] for row in connection.execute("SELECT keyword FROM post_topics")]
+    connection.close()
+    assert tags == ["IVF"]
+
+
+def test_cli_build_missing_keywords_file_returns_error(tmp_path, capsys):
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    missing = tmp_path / "missing.txt"
+
+    code = cli_main(
+        [
+            "build",
+            "--raw-dir",
+            str(raw),
+            "--db",
+            str(tmp_path / "dataset.db"),
+            "--workers",
+            "1",
+            "--keywords",
+            str(missing),
+        ]
+    )
+
+    assert code == 1
+    assert "error:" in capsys.readouterr().err
