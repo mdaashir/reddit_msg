@@ -14,6 +14,8 @@ from pathlib import Path
 
 import pandas as pd
 
+from config import loadKeywords
+from topics import compileTopics, matchTopics
 from utils import preprocessText, sentimentComponents
 
 LOGGER = logging.getLogger(__name__)
@@ -226,6 +228,11 @@ EXPORT_COLUMNS = (
     "text_neu",
     "text_pos",
     "text_compound",
+    "topics",
+)
+
+POST_EXPORT_COLUMNS = tuple(
+    column for column in EXPORT_COLUMNS if column != "topics"
 )
 
 SCHEMA = """
@@ -258,6 +265,12 @@ CREATE TABLE IF NOT EXISTS posts (
 CREATE INDEX IF NOT EXISTS idx_posts_natural_key ON posts(natural_key);
 CREATE INDEX IF NOT EXISTS idx_posts_subreddit ON posts(subreddit);
 CREATE INDEX IF NOT EXISTS idx_posts_created_utc ON posts(created_utc);
+CREATE TABLE IF NOT EXISTS post_topics (
+    post_key TEXT NOT NULL REFERENCES posts(post_key) ON DELETE CASCADE,
+    keyword TEXT NOT NULL,
+    PRIMARY KEY (post_key, keyword)
+);
+CREATE INDEX IF NOT EXISTS idx_post_topics_keyword ON post_topics(keyword);
 """
 
 UPDATED_FIELDS = ", ".join(
@@ -283,6 +296,7 @@ class BuildStats:
     current_posts: int = 0
     rows_written: int = 0
     rows_in_database: int = 0
+    posts_tagged: int = 0
 
 
 def iterRunFiles(raw_dir):
@@ -319,6 +333,7 @@ def connect(db_path):
     path.parent.mkdir(parents=True, exist_ok=True)
     connection = sqlite3.connect(path)
     connection.row_factory = sqlite3.Row
+    connection.execute("PRAGMA foreign_keys = ON")
     return connection
 
 
@@ -327,8 +342,13 @@ def initSchema(connection):
     connection.commit()
 
 
-def upsertPosts(connection, rows):
+def upsertPosts(connection, rows, row_topics=None):
     # Keeps exactly one row per post and replaces legacy rows once an id arrives.
+    # Returns the number of posts whose topics were actually written: rows
+    # skipped by either continue guard below never reach the write, so they
+    # must not count as tagged.
+    topics = row_topics or {}
+    posts_tagged = 0
     for row in rows:
         if row["reddit_id"] is not None:
             connection.execute(
@@ -341,8 +361,21 @@ def upsertPosts(connection, rows):
             (row["natural_key"],),
         ).fetchone():
             continue
-        connection.execute(INSERT_SQL, row)
+        cursor = connection.execute(INSERT_SQL, row)
+        if cursor.rowcount == 0:
+            continue
+        connection.execute(
+            "DELETE FROM post_topics WHERE post_key = ?", (row["post_key"],)
+        )
+        for keyword in topics.get(row["post_key"], ()):
+            connection.execute(
+                "INSERT OR IGNORE INTO post_topics (post_key, keyword) VALUES (?, ?)",
+                (row["post_key"], keyword),
+            )
+        if topics.get(row["post_key"]):
+            posts_tagged += 1
     connection.commit()
+    return posts_tagged
 
 
 def _readRunTask(path):
@@ -360,9 +393,11 @@ def _collectRuns(paths, workers):
         return list(pool.map(_readRunTask, paths))
 
 
-def buildDataset(raw_dir, db_path, workers=None):
+def buildDataset(raw_dir, db_path, workers=None, keywords=None):
     if workers is None:
         workers = min(8, os.cpu_count() or 1)
+    if keywords is None:
+        keywords = loadKeywords()
     stats = BuildStats()
     rows = []
     for path, run_rows, skipped, error in _collectRuns(iterRunFiles(raw_dir), workers):
@@ -384,10 +419,18 @@ def buildDataset(raw_dir, db_path, workers=None):
     )
     stats.current_posts = len(unique_rows) - stats.legacy_posts
 
+    compiled = compileTopics(keywords)
+    row_topics = {}
+    for row in unique_rows:
+        text = " ".join(
+            part for part in (row["processed_title"], row["processed_text"]) if part
+        )
+        row_topics[row["post_key"]] = matchTopics(text, compiled)
+
     connection = connect(db_path)
     try:
         initSchema(connection)
-        upsertPosts(connection, unique_rows)
+        stats.posts_tagged = upsertPosts(connection, unique_rows, row_topics)
         stats.rows_in_database = connection.execute(
             "SELECT COUNT(*) FROM posts"
         ).fetchone()[0]
@@ -397,15 +440,36 @@ def buildDataset(raw_dir, db_path, workers=None):
 
 
 def exportDataset(db_path, out_path, include_author=True):
-    columns = [c for c in EXPORT_COLUMNS if include_author or c != "author"]
+    columns = [c for c in POST_EXPORT_COLUMNS if include_author or c != "author"]
     connection = connect(db_path)
     try:
         frame = pd.read_sql_query(
             f"SELECT {', '.join(columns)} FROM posts ORDER BY created_utc, post_key",
             connection,
         )
+        # Databases created before post_topics existed have no such table;
+        # create it narrowly (same definition as in SCHEMA) so the export
+        # below yields an empty topics column instead of failing. Running
+        # this after the posts query keeps a missing-posts database an error.
+        connection.execute(
+            "CREATE TABLE IF NOT EXISTS post_topics ("
+            "post_key TEXT NOT NULL REFERENCES posts(post_key) ON DELETE CASCADE, "
+            "keyword TEXT NOT NULL, "
+            "PRIMARY KEY (post_key, keyword))"
+        )
+        connection.commit()
+        topic_rows = pd.read_sql_query(
+            "SELECT post_key, keyword FROM post_topics "
+            "ORDER BY post_key, keyword",
+            connection,
+        )
     finally:
         connection.close()
+    if topic_rows.empty:
+        frame["topics"] = ""
+    else:
+        grouped = topic_rows.groupby("post_key")["keyword"].apply(";".join)
+        frame["topics"] = frame["post_key"].map(grouped).fillna("")
     out = Path(out_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     frame.to_csv(out, index=False, encoding="utf-8")

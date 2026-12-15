@@ -6,7 +6,12 @@ import argparse
 import logging
 import sys
 
-from config import DEFAULT_SUBREDDITS, loadSubreddits
+from config import (
+    DEFAULT_KEYWORDS,
+    DEFAULT_SUBREDDITS,
+    loadKeywords,
+    loadSubreddits,
+)
 from dataset import buildDataset, exportDataset
 from dotenv import load_dotenv
 from fetch import SORT_CHOICES
@@ -67,7 +72,14 @@ def _ingestCommand(args):
 
 
 def _buildCommand(args):
-    stats = buildDataset(args.raw_dir, args.db, workers=args.workers)
+    try:
+        keywords = loadKeywords(args.keywords)
+        stats = buildDataset(
+            args.raw_dir, args.db, workers=args.workers, keywords=keywords
+        )
+    except (OSError, ValueError) as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 1
     print(f"files read: {stats.files_read} (skipped {stats.files_skipped})")
     print(f"records read: {stats.records_read} (skipped {stats.records_skipped})")
     print(f"duplicates dropped: {stats.duplicates_dropped}")
@@ -75,6 +87,7 @@ def _buildCommand(args):
     print(f"legacy posts: {stats.legacy_posts}")
     print(f"current posts: {stats.current_posts}")
     print(f"rows in database: {stats.rows_in_database}")
+    print(f"posts tagged: {stats.posts_tagged}")
     return 0
 
 
@@ -106,6 +119,7 @@ def buildParser():
     build_parser.add_argument("--raw-dir", default=DEFAULT_RAW_DIR)
     build_parser.add_argument("--db", default=DEFAULT_DB)
     build_parser.add_argument("--workers", type=int, default=None)
+    build_parser.add_argument("--keywords", default=str(DEFAULT_KEYWORDS))
     build_parser.set_defaults(handler=_buildCommand)
 
     export_parser = subparsers.add_parser(
