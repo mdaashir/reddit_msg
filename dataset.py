@@ -14,6 +14,8 @@ from pathlib import Path
 
 import pandas as pd
 
+from config import loadKeywords
+from topics import compileTopics, matchTopics
 from utils import preprocessText, sentimentComponents
 
 LOGGER = logging.getLogger(__name__)
@@ -258,6 +260,12 @@ CREATE TABLE IF NOT EXISTS posts (
 CREATE INDEX IF NOT EXISTS idx_posts_natural_key ON posts(natural_key);
 CREATE INDEX IF NOT EXISTS idx_posts_subreddit ON posts(subreddit);
 CREATE INDEX IF NOT EXISTS idx_posts_created_utc ON posts(created_utc);
+CREATE TABLE IF NOT EXISTS post_topics (
+    post_key TEXT NOT NULL REFERENCES posts(post_key) ON DELETE CASCADE,
+    keyword TEXT NOT NULL,
+    PRIMARY KEY (post_key, keyword)
+);
+CREATE INDEX IF NOT EXISTS idx_post_topics_keyword ON post_topics(keyword);
 """
 
 UPDATED_FIELDS = ", ".join(
@@ -319,6 +327,7 @@ def connect(db_path):
     path.parent.mkdir(parents=True, exist_ok=True)
     connection = sqlite3.connect(path)
     connection.row_factory = sqlite3.Row
+    connection.execute("PRAGMA foreign_keys = ON")
     return connection
 
 
